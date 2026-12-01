@@ -13,7 +13,7 @@ Configure the Openflow (NiFi) flow that routes EDI files from source through par
 ## Flow Architecture
 
 ```
-ListS3 → FetchS3 → SplitContent (ST*...SE*) → ParseX12ToJSON → RouteOnAttribute → PutSnowpipeStreaming × N
+ListS3 → FetchS3 → ParseX12ToJSON → SplitRecord (JSON) → RouteOnAttribute → PutSnowpipeStreaming × N
 ```
 
 ## Processor Configuration
@@ -26,12 +26,15 @@ ListS3 → FetchS3 → SplitContent (ST*...SE*) → ParseX12ToJSON → RouteOnAt
 ### FetchS3
 - Same bucket/credentials as ListS3
 
-### SplitContent
-- Split on: `ST*` (transaction set header)
-- This isolates individual transactions for per-record parsing
-- Keep header: yes (needed for envelope detection)
+### Do NOT split before parsing
+- Never split raw X12 on `ST*` (or any segment other than `ISA`). Only the first
+  chunk keeps the ISA header, which declares the delimiters; headerless chunks
+  are rejected by ParseX12ToJSON (≥0.7.0) and older versions silently dropped records.
+- Parse whole interchanges. ParseX12ToJSON already iterates every ST/SE set.
+- For very large files, split on `ISA` boundaries only, so each chunk starts with a real header.
 
 ### ParseX12ToJSON
+- Requires each FlowFile to begin with the ISA segment
 - Transaction Type Filter: comma-separated list of supported types (e.g., `834,835,837,278`)
 - Output Mode: `ndjson`
 - Include Raw Segments: `true`
@@ -58,7 +61,7 @@ ListS3 → FetchS3 → SplitContent (ST*...SE*) → ParseX12ToJSON → RouteOnAt
 ## Key Considerations
 
 1. **S3 directory objects**: If source has directory placeholder objects (0-byte), add a filter to ListS3 (size > 0)
-2. **SplitContent boundaries**: The split puts ISA/GS envelope in the first split only — ParseX12ToJSON handles this gracefully
+2. **No pre-parse splitting**: Each FlowFile must start with an ISA segment. Split the JSON output (SplitRecord), not the raw X12.
 3. **Back-pressure**: Configure back-pressure on PutSnowpipeStreaming to prevent overwhelming the streaming channel
 4. **Error handling**: Route ParseX12ToJSON failures to a dedicated error queue for investigation
 

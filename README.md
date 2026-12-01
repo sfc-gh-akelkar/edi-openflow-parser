@@ -75,7 +75,7 @@ EDI Files (S3/SFTP/Stage)
 │  Ingestion (choose one path)                            │
 │                                                         │
 │  Path A: Openflow (streaming, production)               │
-│  ListS3 → FetchS3 → SplitContent(ST*) → ParseX12ToJSON │
+│  ListS3 → FetchS3 → ParseX12ToJSON → SplitRecord       │
 │  → RouteOnAttribute → PutSnowpipeStreaming × N tables   │
 │                                                         │
 │  Path B: Python UDF Lite (batch, PoC)                   │

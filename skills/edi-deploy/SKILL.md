@@ -38,7 +38,7 @@ B) Python UDF Lite — Stored procedure-based parsing in Snowflake
 - Output NAR file path
 
 ### Phase 2: Flow Wiring (`phases/phase-openflow-flow.md`)
-- Configure: ListS3 → FetchS3 → SplitContent (on ST*) → ParseX12ToJSON → RouteOnAttribute → PutSnowpipeStreaming
+- Configure: ListS3 → FetchS3 → ParseX12ToJSON → SplitRecord → RouteOnAttribute → PutSnowpipeStreaming (never split raw X12 on ST*)
 - RouteOnAttribute routing rules based on `x12.transaction.types`
 - One PutSnowpipeStreaming per transaction type (targets different tables)
 
@@ -50,7 +50,7 @@ B) Python UDF Lite — Stored procedure-based parsing in Snowflake
 ## Python UDF Lite Path
 
 ### Phase: UDF Deployment (`phases/phase-udf-lite.md`)
-- Deploy `parse_edi()` stored procedure (same logic as NAR, pure Python)
+- Deploy `PARSE_EDI` from `sql/03_parse_edi_proc.sql`; it imports `x12_processors/core.py` from a stage (never inline parser code)
 - Create RAW_EDI staging table + internal stage
 - Create Snowpipe for auto-ingest (or manual COPY INTO)
 - Create scheduled TASK to parse raw → typed tables
