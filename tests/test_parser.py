@@ -51,6 +51,7 @@ sys.modules["nifiapi.properties"] = nifiapi_props
 # Now import the real parser
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from x12_processors.ParseX12ToJSON import ParseX12ToJSON
+from x12_processors.core import X12Parser
 from x12_processors.field_maps import FIELD_MAPS, ST_CODE_TO_TRANSACTION
 
 SAMPLE_DIR = os.path.join(os.path.dirname(__file__), "sample_data")
@@ -67,8 +68,7 @@ def _parse(raw, allowed_types=None, include_raw=False, include_envelope=True):
 def test_delimiter_detection():
     with open(os.path.join(SAMPLE_DIR, "sample_837p.x12")) as f:
         raw = f.read()
-    processor = ParseX12ToJSON()
-    d = processor._detect_delimiters(raw)
+    d = X12Parser()._detect_delimiters(raw)
     assert d is not None
     element_sep, sub_sep, segment_sep = d
     assert element_sep == "*"
@@ -231,9 +231,19 @@ def test_no_positional_fallback_for_known_types():
 
 
 def test_malformed_input():
-    processor = ParseX12ToJSON()
-    result = processor._detect_delimiters("NOT AN X12 FILE")
+    result = X12Parser()._detect_delimiters("NOT AN X12 FILE")
     assert result is None
+
+
+
+def test_core_imports_without_nifi():
+    """PARSE_EDI imports core.py inside Snowflake, where nifiapi does not exist."""
+    import subprocess
+    src = os.path.join(os.path.dirname(__file__), "..", "src")
+    code = ("import sys; sys.modules['nifiapi'] = None; "
+            "from x12_processors.core import X12Parser; print('ok')")
+    out = subprocess.run([sys.executable, "-c", code], cwd=src, capture_output=True, text=True)
+    assert out.stdout.strip() == "ok", out.stderr
 
 
 if __name__ == "__main__":
@@ -250,3 +260,88 @@ if __name__ == "__main__":
     print(f"\n{passed}/{passed+failed} tests passed")
     if failed:
         sys.exit(1)
+
+
+# --- Regression: ISA detection must be anchored (LISA bug) -----------------
+
+import pytest
+
+
+def _834_with_members(names):
+    isa = ("ISA*00*          *00*          *ZZ*SENDER123      *ZZ*RECEIVER456    "
+           "*240115*1200*^*00501*000000001*0*P*:~")
+    body = ["GS*BE*SENDER*RECEIVER*20240115*1200*1*X*005010X220A1",
+            "ST*834*0001*005010X220A1", "BGN*00*12456789*20240115*1200****2"]
+    for i, first in enumerate(names):
+        body += ["INS*Y*18*021*20*A***FT", f"REF*0F*M{i:05d}",
+                 f"NM1*IL*1*SMITH*{first}*A***34*{100000000 + i}",
+                 "HD*021**HLT*PLAN001*EMP"]
+    body += [f"SE*{len(body)}*0001", "GE*1*1", "IEA*1*000000001"]
+    return isa + "~".join(body) + "~"
+
+
+def test_isa_inside_member_name_does_not_drop_records():
+    names = ["JOHN", "JANE", "LISA", "ISAAC", "MARISA", "ANA", "BOB", "CHO", "DEV", "ELI"]
+    records = _parse(_834_with_members(names))
+    assert len(records) == 10
+    assert {r.get("member_first_name") for r in records} == set(names)
+
+
+def test_chunk_without_leading_isa_is_rejected():
+    chunk = "ST*834*0002~BGN*00*1*20260101~INS*Y*18*021~NM1*IL*1*SMITH*LISA~SE*5*0002~"
+    with pytest.raises(ValueError, match="delimiters"):
+        _parse(chunk)
+
+
+def test_nonstandard_delimiters():
+    edi = _834_with_members(["LISA", "JOHN"]).replace("*", "|").replace("~", "\n")
+    records = _parse(edi)
+    assert [r.get("member_first_name") for r in records] == ["LISA", "JOHN"]
+
+
+def test_leading_bom_and_whitespace_ok():
+    assert len(_parse("\ufeff\r\n" + _834_with_members(["LISA"]))) == 1
+
+
+def test_headerless_split_chunk_fails_loud_not_silent():
+    """Reproduces the ST*-split failure: a chunk with no ISA but a member named
+    LISA used to yield wrong delimiters and silently drop records."""
+    full = _834_with_members(["LISA"] + [f"M{i}" for i in range(9)])
+    chunk = full[full.index("ST*834"):]   # what SplitContent on ST* hands the parser
+    with pytest.raises(ValueError, match="delimiters"):
+        _parse(chunk)
+
+
+# --- ST/SE envelope integrity: malformed sets must fail, never drop silently ---
+
+def test_st_opened_before_previous_se_raises():
+    f = _834_with_members(["LISA", "JOHN"])
+    bad = f[:f.index("SE*")] + "ST*834*0002*005010X220A1~INS*Y*18*021~SE*3*0002~GE*1*1~IEA*1*000000001~"
+    with pytest.raises(ValueError, match="opened before SE"):
+        _parse(bad)
+
+
+def test_truncated_transaction_set_raises():
+    f = _834_with_members(["LISA", "JOHN"])
+    with pytest.raises(ValueError, match="not closed by SE"):
+        _parse(f[:f.index("SE*")])
+
+
+def test_se_control_number_mismatch_raises():
+    f = _834_with_members(["LISA"])
+    with pytest.raises(ValueError, match="SE02"):
+        _parse(f.replace("*0001~GE", "*9999~GE"))
+
+
+def test_se_segment_count_mismatch_raises():
+    f = _834_with_members(["LISA"])
+    se = f[f.index("SE*"):].split("~")[0]
+    count = int(se.split("*")[1])
+    with pytest.raises(ValueError, match="SE01"):
+        _parse(f.replace(se, f"SE*{count + 1}*0001"))
+
+
+def test_se_without_st_raises():
+    f = _834_with_members(["LISA"])
+    with pytest.raises(ValueError, match="without a matching ST"):
+        _parse(f.replace("GE*1*1~", "SE*1*0009~GE*1*1~"))
